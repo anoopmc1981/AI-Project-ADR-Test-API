@@ -1,0 +1,237 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'ADR Scanner Test API - Mock Fyers API on AWS Lambda + API Gateway'
+
+Parameters:
+  MockScenario:
+    Type: String
+    Default: stable
+    AllowedValues:
+      - stable
+      - high_volatility
+      - reversal
+      - no_crossing
+    Description: Mock data scenario for testing
+  
+  LambdaMemory:
+    Type: Number
+    Default: 512
+    MinValue: 128
+    MaxValue: 3008
+    Description: Lambda memory allocation (MB)
+  
+  LambdaTimeout:
+    Type: Number
+    Default: 30
+    MinValue: 3
+    MaxValue: 900
+    Description: Lambda timeout (seconds)
+
+Resources:
+  # S3 bucket for Lambda code
+  LambdaCodeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'adr-test-api-code-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            NoncurrentVersionExpirationInDays: 30
+            Status: Enabled
+
+  # IAM role for Lambda
+  TestAPILambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3CodeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub '${LambdaCodeBucket.Arn}/*'
+
+  # Lambda function for Test API
+  TestAPIFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: adr-test-api
+      Runtime: python3.11
+      Handler: lambda_handler.lambda_handler
+      Role: !GetAtt TestAPILambdaRole.Arn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemory
+      ReservedConcurrentExecutions: 100
+      Environment:
+        Variables:
+          MOCK_SCENARIO: !Ref MockScenario
+          DEBUG: 'false'
+      Code:
+        ZipFile: |
+          # Placeholder - will be replaced with actual code
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'Placeholder'}
+
+  # API Gateway REST API
+  TestAPIRestAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: adr-test-api
+      Description: Mock Fyers API for ADR Scanner testing
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # Root resource proxy
+  ProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref TestAPIRestAPI
+      ParentId: !GetAtt TestAPIRestAPI.RootResourceId
+      PathPart: '{proxy+}'
+
+  # Proxy method - ANY
+  ProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref TestAPIRestAPI
+      ResourceId: !Ref ProxyResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${TestAPIFunction.Arn}/invocations'
+
+  # Root resource method
+  RootMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref TestAPIRestAPI
+      ResourceId: !GetAtt TestAPIRestAPI.RootResourceId
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${TestAPIFunction.Arn}/invocations'
+
+  # Lambda permission for API Gateway
+  LambdaAPIGatewayPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TestAPIFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TestAPIRestAPI}/*/*'
+
+  # API Deployment
+  APIDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - ProxyMethod
+      - RootMethod
+    Properties:
+      RestApiId: !Ref TestAPIRestAPI
+      StageName: dev
+
+  # CloudWatch Log Group
+  TestAPILogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${TestAPIFunction}'
+      RetentionInDays: 7
+
+  # CloudWatch Alarm - Function Errors
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: adr-test-api-errors
+      AlarmDescription: Alert when Test API Lambda has errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TestAPIFunction
+
+  # CloudWatch Alarm - Function Throttles
+  LambdaThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: adr-test-api-throttles
+      AlarmDescription: Alert when Test API Lambda is throttled
+      MetricName: Throttles
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TestAPIFunction
+
+  # CloudWatch Alarm - API Errors
+  APIErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: adr-test-api-gateway-errors
+      AlarmDescription: Alert when API Gateway returns 5xx errors
+      MetricName: 5XXError
+      Namespace: AWS/ApiGateway
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: ApiName
+          Value: adr-test-api
+
+Outputs:
+  APIEndpoint:
+    Description: Test API endpoint URL
+    Value: !Sub 'https://${TestAPIRestAPI}.execute-api.${AWS::Region}.amazonaws.com/dev'
+    Export:
+      Name: ADRTestAPIEndpoint
+
+  LambdaFunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt TestAPIFunction.Arn
+    Export:
+      Name: ADRTestAPILambdaArn
+
+  CodeBucketName:
+    Description: S3 bucket for Lambda code
+    Value: !Ref LambdaCodeBucket
+    Export:
+      Name: ADRTestAPICodeBucket
+
+  MockScenario:
+    Description: Current mock scenario
+    Value: !Ref MockScenario
+    Export:
+      Name: ADRTestAPIMockScenario

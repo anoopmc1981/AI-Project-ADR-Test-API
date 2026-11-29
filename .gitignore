@@ -1,0 +1,77 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+*.log
+
+# Build artifacts
+*.zip
+adr-test-api-code.zip
+deployment/
+
+# Temporary files
+*.tmp
+*.bak
+*~
+
+# AWS
+aws-credentials
+.aws/
+temp_role_policy.json
+trust-policy.json
+policy.json
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Deployment
+DEPLOYMENT_SUMMARY.md
+response.json
+output.json
+diagnostics.txt
+
+# OS
+Thumbs.db
+.DS_Store

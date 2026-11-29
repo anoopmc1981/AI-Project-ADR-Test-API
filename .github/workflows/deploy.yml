@@ -1,0 +1,394 @@
+name: Deploy Test API to AWS
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+    inputs:
+      mock_scenario:
+        description: 'Mock scenario for testing'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - high_volatility
+          - reversal
+          - no_crossing
+
+env:
+  AWS_REGION: ap-south-1
+  LAMBDA_MEMORY: 512
+  LAMBDA_TIMEOUT: 30
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    
+    permissions:
+      id-token: write
+      contents: read
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install boto3 botocore
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Create deployment package
+        run: |
+          mkdir -p deployment
+          cp app.py lambda_handler.py requirements.txt deployment/
+          cd deployment
+          pip install -q -r requirements.txt -t .
+          zip -q -r ../adr-test-api-code.zip .
+          cd ..
+          ls -lh adr-test-api-code.zip
+      
+      - name: Upload to S3
+        env:
+          ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          BUCKET_NAME="adr-test-api-code-${ACCOUNT_ID}"
+          aws s3api create-bucket \
+            --bucket "$BUCKET_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --create-bucket-configuration LocationConstraint=${{ env.AWS_REGION }} 2>/dev/null || true
+          aws s3 cp adr-test-api-code.zip "s3://$BUCKET_NAME/" --region ${{ env.AWS_REGION }}
+          echo "S3_BUCKET=$BUCKET_NAME" >> $GITHUB_ENV
+      
+      - name: Deploy CloudFormation stack
+        env:
+          MOCK_SCENARIO: ${{ github.event.inputs.mock_scenario || 'stable' }}
+        run: |
+          STACK_NAME="adr-test-api-stack"
+          aws cloudformation deploy \
+            --template-file template.yaml \
+            --stack-name "$STACK_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --parameter-overrides \
+              MockScenario="${MOCK_SCENARIO}" \
+              LambdaMemory="${{ env.LAMBDA_MEMORY }}" \
+              LambdaTimeout="${{ env.LAMBDA_TIMEOUT }}" \
+            --capabilities CAPABILITY_IAM \
+            --no-fail-on-empty-changeset
+      
+      - name: Get stack outputs
+        run: |
+          STACK_NAME="adr-test-api-stack"
+          
+          API_ENDPOINT=$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --query 'Stacks[0].Outputs[?OutputKey==`APIEndpoint`].OutputValue' \
+            --output text)
+          
+          LAMBDA_ARN=$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --query 'Stacks[0].Outputs[?OutputKey==`LambdaFunctionArn`].OutputValue' \
+            --output text)
+          
+          echo "API_ENDPOINT=$API_ENDPOINT" >> $GITHUB_ENV
+          echo "LAMBDA_FUNCTION=$(echo $LAMBDA_ARN | awk -F: '{print $NF}')" >> $GITHUB_ENV
+      
+      - name: Update Lambda function code
+        run: |
+          aws lambda update-function-code \
+            --function-name ${{ env.LAMBDA_FUNCTION }} \
+            --s3-bucket ${{ env.S3_BUCKET }} \
+            --s3-key "adr-test-api-code.zip" \
+            --region ${{ env.AWS_REGION }}
+          
+          # Wait for update to complete
+          sleep 5
+      
+      - name: Test API endpoints
+        run: |
+          API_ENDPOINT="${{ env.API_ENDPOINT }}"
+          
+          echo "Testing API endpoints..."
+          echo ""
+          
+          # Health check
+          echo "1. Health check:"
+          curl -s "$API_ENDPOINT/health" | python -m json.tool
+          echo ""
+          
+          # Get token
+          echo "2. Get token:"
+          curl -s -X POST "$API_ENDPOINT/token" \
+            -H "Content-Type: application/json" \
+            -d '{"appIdHash":"test","appType":"web","code":"test"}' | python -m json.tool
+          echo ""
+          
+          # Get quotes
+          echo "3. Get quotes (sample):"
+          curl -s "$API_ENDPOINT/quotes?symbols=NSE:INFY-EQ,NSE:TCS-EQ" | python -m json.tool
+          echo ""
+          
+          # Get master
+          echo "4. Get master:"
+          curl -s "$API_ENDPOINT/master" | head -50
+          echo ""
+      
+      - name: Create deployment summary
+        run: |
+          cat > DEPLOYMENT_SUMMARY.md << EOF
+          # Test API Deployment Summary
+          
+          **Deployment Date:** $(date -u +'%Y-%m-%d %H:%M:%S UTC')
+          **Region:** ${{ env.AWS_REGION }}
+          **Mock Scenario:** ${{ github.event.inputs.mock_scenario || 'stable' }}
+          
+          ## API Endpoint
+          \`\`\`
+          ${{ env.API_ENDPOINT }}
+          \`\`\`
+          
+          ## Configuration
+          - Lambda Memory: ${{ env.LAMBDA_MEMORY }} MB
+          - Lambda Timeout: ${{ env.LAMBDA_TIMEOUT }} s
+          - S3 Bucket: ${{ env.S3_BUCKET }}
+          
+          ## Endpoints
+          - **GET /** — API documentation
+          - **GET /health** — Health check
+          - **POST /token** — Get mock Fyers token
+          - **GET /history** — Historical daily candles
+          - **GET /quotes** — Live quotes (up to 50 symbols)
+          - **GET /master** — NIFTY 50 instrument master
+          
+          ## Test Commands
+          
+          \`\`\`bash
+          # Health check
+          curl ${{ env.API_ENDPOINT }}/health
+          
+          # Get token
+          curl -X POST ${{ env.API_ENDPOINT }}/token \\
+            -H "Content-Type: application/json" \\
+            -d '{"appIdHash":"test","appType":"web","code":"test"}'
+          
+          # Get quotes
+          curl "${{ env.API_ENDPOINT }}/quotes?symbols=NSE:INFY-EQ,NSE:TCS-EQ,NSE:WIPRO-EQ"
+          
+          # Get historical data
+          curl "${{ env.API_ENDPOINT }}/history?symbol=NSE:INFY-EQ&resolution=D&range_from=1234567890&range_to=1234654290"
+          \`\`\`
+          
+          ## Integration with ADR Scanner
+          
+          Update your ADR Lambda environment variable:
+          \`\`\`
+          FYERS_API_BASE = ${{ env.API_ENDPOINT }}
+          \`\`\`
+          
+          ## Monitoring
+          
+          CloudWatch logs: `/aws/lambda/adr-test-api`
+          
+          CloudWatch alarms:
+          - adr-test-api-errors
+          - adr-test-api-throttles
+          - adr-test-api-gateway-errors
+          
+          EOF
+          cat DEPLOYMENT_SUMMARY.md
+      
+      - name: Upload deployment summary
+        uses: actions/upload-artifact@v3
+        with:
+          name: deployment-summary
+          path: DEPLOYMENT_SUMMARY.md
+      
+      - name: Slack notification (optional)
+        if: always()
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -n "$SLACK_WEBHOOK" ]; then
+            if [ "${{ job.status }}" = "success" ]; then
+              MESSAGE="✅ Test API deployed successfully to ${{ env.API_ENDPOINT }}"
+              COLOR="good"
+            else
+              MESSAGE="❌ Test API deployment failed"
+              COLOR="danger"
+            fi
+            
+            curl -X POST "$SLACK_WEBHOOK" \
+              -H 'Content-Type: application/json' \
+              -d "{
+                \"attachments\": [{
+                  \"color\": \"$COLOR\",
+                  \"title\": \"ADR Test API Deployment\",
+                  \"text\": \"$MESSAGE\",
+                  \"fields\": [
+                    {\"title\": \"Scenario\", \"value\": \"${{ github.event.inputs.mock_scenario || 'stable' }}\", \"short\": true},
+                    {\"title\": \"Region\", \"value\": \"${{ env.AWS_REGION }}\", \"short\": true},
+                    {\"title\": \"Endpoint\", \"value\": \"${{ env.API_ENDPOINT }}\", \"short\": false}
+                  ]
+                }]
+              }" || true
+          fi
+
+  update-secrets:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    needs: deploy
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Create secrets guide
+        run: |
+          cat > GITHUB_SECRETS_SETUP.md << 'EOF'
+          # GitHub Secrets Setup for Test API Deployment
+          
+          ## Required Secrets
+          
+          Add these secrets to your GitHub repository:
+          
+          ### 1. AWS_ACCOUNT_ID
+          **Value:** Your AWS Account ID
+          **Example:** `471533886200`
+          
+          ```bash
+          aws sts get-caller-identity --query Account --output text
+          ```
+          
+          ### 2. AWS_ROLE_ARN (for OIDC)
+          **Value:** IAM Role ARN for GitHub Actions OIDC
+          **Example:** `arn:aws:iam::471533886200:role/github-actions-role`
+          
+          **To create the role:**
+          
+          ```bash
+          # 1. Create OIDC provider (one-time)
+          aws iam create-open-id-connect-provider \
+            --url "https://token.actions.githubusercontent.com" \
+            --client-id-list "sts.amazonaws.com"
+          
+          # 2. Create trust policy (trust-policy.json)
+          cat > trust-policy.json << 'POLICY'
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "Federated": "arn:aws:iam::YOUR_ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
+                },
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                  "StringEquals": {
+                    "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                    "token.actions.githubusercontent.com:sub": "repo:YOUR_GITHUB_ORG/AI-Project-ADR-Test-API:ref:refs/heads/main"
+                  }
+                }
+              }
+            ]
+          }
+          POLICY
+          
+          # 3. Create role
+          aws iam create-role \
+            --role-name github-actions-role \
+            --assume-role-policy-document file://trust-policy.json
+          
+          # 4. Attach policy (permissions)
+          cat > policy.json << 'POLICY'
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "lambda:*",
+                  "apigateway:*",
+                  "s3:*",
+                  "iam:*",
+                  "logs:*",
+                  "cloudformation:*",
+                  "cloudwatch:*"
+                ],
+                "Resource": "*"
+              }
+            ]
+          }
+          POLICY
+          
+          aws iam put-role-policy \
+            --role-name github-actions-role \
+            --policy-name github-actions-policy \
+            --policy-document file://policy.json
+          ```
+          
+          ### 3. SLACK_WEBHOOK_URL (optional)
+          **Value:** Your Slack webhook URL
+          **To get it:**
+          1. Go to https://api.slack.com/apps
+          2. Create a new app or select existing
+          3. Enable Incoming Webhooks
+          4. Create a new webhook to your channel
+          
+          ## Adding Secrets
+          
+          ### Via GitHub UI
+          1. Go to your repository
+          2. Settings → Secrets and variables → Actions
+          3. Click "New repository secret"
+          4. Enter name and value
+          
+          ### Via GitHub CLI
+          
+          ```bash
+          gh secret set AWS_ACCOUNT_ID --body "471533886200"
+          gh secret set AWS_ROLE_ARN --body "arn:aws:iam::471533886200:role/github-actions-role"
+          gh secret set SLACK_WEBHOOK_URL --body "https://hooks.slack.com/services/..."
+          ```
+          
+          ## Verification
+          
+          ```bash
+          gh secret list
+          ```
+          
+          ## IAM Permissions Required
+          
+          Minimum permissions for GitHub Actions role:
+          
+          - `cloudformation:*`
+          - `lambda:*`
+          - `apigateway:*`
+          - `s3:*`
+          - `iam:PassRole` (for Lambda execution role)
+          - `logs:*` (CloudWatch logs)
+          - `cloudwatch:*` (alarms and metrics)
+          
+          EOF
+          cat GITHUB_SECRETS_SETUP.md
+      
+      - name: Upload secrets setup guide
+        uses: actions/upload-artifact@v3
+        with:
+          name: secrets-setup-guide
+          path: GITHUB_SECRETS_SETUP.md
