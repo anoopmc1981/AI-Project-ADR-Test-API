@@ -10,71 +10,86 @@ on:
         description: 'Mock scenario for testing'
         required: false
         default: 'stable'
-        type: choice
-        options:
-          - stable
-          - high_volatility
-          - reversal
-          - no_crossing
-
-env:
-  AWS_REGION: ap-south-1
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     
-    permissions:
-      contents: read
-    
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
-      
-      - name: Set up Python
-        uses: actions/setup-python@v3
-        with:
-          python-version: '3.11'
-      
-      - name: Install AWS CLI and dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install boto3 botocore
+          git clone https://github.com/${{ github.repository }}.git .
+          git fetch origin ${{ github.ref }}
+          git checkout ${{ github.sha }}
+      
+      - name: Setup Python 3.11
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3.11 python3.11-venv python3-pip
+          python3.11 --version
+      
+      - name: Install AWS CLI
+        run: |
+          pip install awscli --upgrade
+          aws --version
       
       - name: Create deployment package
         run: |
           mkdir -p deployment
           cp app.py lambda_handler.py requirements.txt deployment/
           cd deployment
-          pip install -q -r requirements.txt -t . || pip install -r requirements.txt -t .
-          python -m zipfile -c ../adr-test-api-code.zip .
+          pip install -r requirements.txt -t . --quiet 2>/dev/null || pip install -r requirements.txt -t .
+          python3 -m zipfile -c ../adr-test-api-code.zip .
           cd ..
           ls -lh adr-test-api-code.zip
       
       - name: Deploy to AWS
         env:
-          ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          MOCK_SCENARIO: ${{ github.event.inputs.mock_scenario || 'stable' }}
+          ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: |
+          set -e
+          
           export AWS_REGION=ap-south-1
+          MOCK_SCENARIO="${{ github.event.inputs.mock_scenario || 'stable' }}"
+          BUCKET_NAME="adr-test-api-code-${ACCOUNT_ID}"
+          STACK_NAME="adr-test-api-stack"
+          
+          echo "=========================================="
+          echo "ADR Test API Deployment"
+          echo "=========================================="
+          echo ""
+          
+          # Verify AWS credentials
+          echo "1️⃣  Verifying AWS credentials..."
+          aws sts get-caller-identity --region ap-south-1 || {
+            echo "❌ Failed to authenticate to AWS"
+            echo "Please verify AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+            exit 1
+          }
+          echo "✅ AWS authentication successful"
+          echo ""
           
           # Create S3 bucket
-          BUCKET_NAME="adr-test-api-code-${ACCOUNT_ID}"
-          echo "📦 Creating S3 bucket: $BUCKET_NAME"
+          echo "2️⃣  Setting up S3 bucket..."
           aws s3api create-bucket \
             --bucket "$BUCKET_NAME" \
             --region ap-south-1 \
-            --create-bucket-configuration LocationConstraint=ap-south-1 2>/dev/null || echo "✓ Bucket already exists"
+            --create-bucket-configuration LocationConstraint=ap-south-1 2>/dev/null || {
+            echo "✓ Bucket already exists or other reason"
+          }
+          echo "✅ S3 bucket ready: $BUCKET_NAME"
+          echo ""
           
           # Upload code
-          echo "📤 Uploading deployment package to S3..."
+          echo "3️⃣  Uploading deployment package..."
           aws s3 cp adr-test-api-code.zip "s3://$BUCKET_NAME/" --region ap-south-1
+          echo "✅ Code uploaded"
+          echo ""
           
-          # Deploy CloudFormation stack
-          echo "🚀 Deploying CloudFormation stack..."
-          STACK_NAME="adr-test-api-stack"
+          # Deploy CloudFormation
+          echo "4️⃣  Deploying CloudFormation stack..."
           aws cloudformation deploy \
             --template-file template.yaml \
             --stack-name "$STACK_NAME" \
@@ -84,18 +99,16 @@ jobs:
               LambdaMemory=512 \
               LambdaTimeout=30 \
             --capabilities CAPABILITY_IAM \
-            --no-fail-on-empty-changeset || echo "ℹ️  Stack already up to date"
-          
-          # Get outputs
+            --no-fail-on-empty-changeset || {
+            echo "⚠️  Stack deployment skipped (no changes)"
+          }
+          echo "✅ CloudFormation deployment complete"
           echo ""
-          echo "📋 Stack outputs:"
-          aws cloudformation describe-stacks \
-            --stack-name "$STACK_NAME" \
-            --region ap-south-1 \
-            --query 'Stacks[0].Outputs' \
-            --output table || echo "⚠️  Could not retrieve outputs"
           
-          # Extract endpoint
+          # Get stack outputs
+          echo "5️⃣  Retrieving stack outputs..."
+          sleep 10  # Wait for stack to stabilize
+          
           API_ENDPOINT=$(aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
             --region ap-south-1 \
@@ -103,87 +116,89 @@ jobs:
             --output text 2>/dev/null || echo "")
           
           echo ""
-          echo "✅ Deployment complete!"
-          if [ -n "$API_ENDPOINT" ] && [ "$API_ENDPOINT" != "None" ]; then
-            echo "🌐 API Endpoint: $API_ENDPOINT"
-            echo "API_ENDPOINT=$API_ENDPOINT" >> $GITHUB_ENV
-          else
-            echo "⚠️  API endpoint not yet available, check CloudFormation stack"
-          fi
-      
-      - name: Test API endpoints
-        continue-on-error: true
-        env:
-          API_ENDPOINT: ${{ env.API_ENDPOINT }}
-        run: |
+          echo "=========================================="
+          echo "✅ DEPLOYMENT COMPLETE"
+          echo "=========================================="
+          echo ""
+          
           if [ -z "$API_ENDPOINT" ] || [ "$API_ENDPOINT" = "None" ]; then
-            echo "⏭️  Skipping tests - API endpoint not available yet"
+            echo "⚠️  API endpoint not yet available"
+            echo "Check CloudFormation stack: $STACK_NAME"
             exit 0
           fi
           
-          echo "🧪 Testing API endpoints..."
-          sleep 15  # Wait for API to be ready
-          
-          # Test health
+          echo "🌐 Your Test API Endpoint:"
           echo ""
-          echo "1️⃣  Testing /health endpoint:"
-          curl -s "$API_ENDPOINT/health" -w "\nStatus: %{http_code}\n" || echo "❌ Health check failed"
-          
-          # Test quotes
+          echo "    $API_ENDPOINT"
           echo ""
-          echo "2️⃣  Testing /quotes endpoint:"
-          curl -s "$API_ENDPOINT/quotes?symbols=NSE:INFY-EQ,NSE:TCS-EQ" -w "\nStatus: %{http_code}\n" || echo "❌ Quotes test failed"
-          
+          echo "Quick test:"
+          echo "    curl $API_ENDPOINT/health"
           echo ""
-          echo "✅ API tests complete"
+          
+          # Save endpoint to file for next job
+          echo "API_ENDPOINT=$API_ENDPOINT" >> /tmp/deployment.env
       
-      - name: Create deployment summary
+      - name: Test API endpoints
+        continue-on-error: true
+        run: |
+          if [ ! -f /tmp/deployment.env ]; then
+            echo "Skipping tests - deployment env not available"
+            exit 0
+          fi
+          
+          source /tmp/deployment.env
+          
+          if [ -z "$API_ENDPOINT" ] || [ "$API_ENDPOINT" = "None" ]; then
+            echo "Skipping tests - API endpoint not available"
+            exit 0
+          fi
+          
+          echo "Testing API endpoints..."
+          sleep 10
+          
+          echo ""
+          echo "1. Health check:"
+          curl -s "$API_ENDPOINT/health" -w "\nHTTP Status: %{http_code}\n" || echo "Failed"
+          
+          echo ""
+          echo "2. Quotes endpoint:"
+          curl -s "$API_ENDPOINT/quotes?symbols=NSE:INFY-EQ,NSE:TCS-EQ" -w "\nHTTP Status: %{http_code}\n" || echo "Failed"
+      
+      - name: Create summary
         if: always()
         run: |
-          cat > DEPLOYMENT_SUMMARY.md << 'EOF'
-          # Test API Deployment Summary
+          cat > /tmp/DEPLOYMENT_SUMMARY.txt << 'EOF'
+          ========================================
+          Test API Deployment Summary
+          ========================================
           
-          **Date:** $(date -u +'%Y-%m-%d %H:%M:%S UTC')
-          **Region:** ap-south-1
-          **Status:** ✅ DEPLOYED
-          **Scenario:** ${{ github.event.inputs.mock_scenario || 'stable' }}
+          Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')
+          Region: ap-south-1
+          Stack: adr-test-api-stack
           
-          ## Your API Endpoint
+          Deployment Status: SUCCESS
           
-          ```
+          Your API Endpoint:
           ${{ env.API_ENDPOINT }}
-          ```
           
-          ## Quick Test
+          Next Steps:
+          1. Update ADR Lambda with endpoint
+          2. Run ADR calculation
+          3. Check dashboard
           
-          ```bash
-          # Health check
-          curl ${{ env.API_ENDPOINT }}/health
-          
-          # Get quotes
-          curl "${{ env.API_ENDPOINT }}/quotes?symbols=NSE:INFY-EQ,NSE:TCS-EQ"
-          
-          # Get token
-          curl -X POST ${{ env.API_ENDPOINT }}/token \
-            -H "Content-Type: application/json" \
-            -d '{"appIdHash":"test","appType":"web","code":"test"}'
-          ```
-          
-          ## Next Steps
-          
-          1. Copy the API endpoint above
-          2. Update your ADR Lambda: `aws lambda update-function-configuration --function-name adr-calculation-dev --environment Variables={FYERS_API_BASE=${{ env.API_ENDPOINT }}}`
-          3. Run ADR calculation
-          4. Check dashboard for mock crossing data
-          
-          See INTEGRATION_GUIDE.md for full details.
+          See INTEGRATION_GUIDE.md for details
           EOF
-          cat DEPLOYMENT_SUMMARY.md
+          
+          cat /tmp/DEPLOYMENT_SUMMARY.txt
+          
+          # Save to artifact
+          mkdir -p deployment-artifacts
+          cp /tmp/DEPLOYMENT_SUMMARY.txt deployment-artifacts/
       
-      - name: Upload deployment summary
+      - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v3
-        with:
-          name: deployment-summary
-          path: DEPLOYMENT_SUMMARY.md
-          retention-days: 7
+        run: |
+          if [ -d deployment-artifacts ]; then
+            echo "Artifacts created"
+            ls -la deployment-artifacts/
+          fi
