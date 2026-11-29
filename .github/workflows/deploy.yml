@@ -53,27 +53,27 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: |
           set -e
           
           export AWS_REGION=ap-south-1
           MOCK_SCENARIO="${{ github.event.inputs.mock_scenario || 'stable' }}"
+          
+          # Get Account ID from AWS credentials
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
           BUCKET_NAME="adr-test-api-code-${ACCOUNT_ID}"
           STACK_NAME="adr-test-api-stack"
           
           echo "=========================================="
           echo "ADR Test API Deployment"
           echo "=========================================="
+          echo "Account ID: $ACCOUNT_ID"
+          echo "Bucket: $BUCKET_NAME"
           echo ""
           
           # Verify AWS credentials
           echo "1️⃣  Verifying AWS credentials..."
-          aws sts get-caller-identity --region ap-south-1 || {
-            echo "❌ Failed to authenticate to AWS"
-            echo "Please verify AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
-            exit 1
-          }
+          aws sts get-caller-identity --region ap-south-1
           echo "✅ AWS authentication successful"
           echo ""
           
@@ -83,7 +83,7 @@ jobs:
             --bucket "$BUCKET_NAME" \
             --region ap-south-1 \
             --create-bucket-configuration LocationConstraint=ap-south-1 2>/dev/null || {
-            echo "✓ Bucket already exists or other reason"
+            echo "✓ Bucket already exists"
           }
           echo "✅ S3 bucket ready: $BUCKET_NAME"
           echo ""
@@ -113,7 +113,7 @@ jobs:
           
           # Get stack outputs
           echo "5️⃣  Retrieving stack outputs..."
-          sleep 10  # Wait for stack to stabilize
+          sleep 10
           
           API_ENDPOINT=$(aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
@@ -138,6 +138,8 @@ jobs:
           echo "    $API_ENDPOINT"
           echo ""
           echo "Quick test:"
+          echo "    curl $API_ENDPOINT/health"
+          echo ""
           echo "    curl $API_ENDPOINT/health"
           echo ""
           
