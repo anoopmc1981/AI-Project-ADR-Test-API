@@ -22,15 +22,14 @@ jobs:
           git fetch origin ${{ github.ref }}
           git checkout ${{ github.sha }}
       
-      - name: Setup Python 3.11
+      - name: Setup Python
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3.11 python3.11-venv python3-pip
-          python3.11 --version
+          python3 --version
+          python3 -m pip --version
       
       - name: Install AWS CLI
         run: |
-          pip install awscli --upgrade
+          python3 -m pip install --upgrade awscli
           aws --version
       
       - name: Create deployment package
@@ -38,8 +37,15 @@ jobs:
           mkdir -p deployment
           cp app.py lambda_handler.py requirements.txt deployment/
           cd deployment
-          pip install -r requirements.txt -t . --quiet 2>/dev/null || pip install -r requirements.txt -t .
-          python3 -m zipfile -c ../adr-test-api-code.zip .
+          python3 -m pip install -r requirements.txt -t . --quiet 2>/dev/null || python3 -m pip install -r requirements.txt -t .
+          
+          # Try zip first, fallback to Python
+          if command -v zip &> /dev/null; then
+            zip -q -r ../adr-test-api-code.zip .
+          else
+            python3 -m zipfile -c ../adr-test-api-code.zip .
+          fi
+          
           cd ..
           ls -lh adr-test-api-code.zip
       
